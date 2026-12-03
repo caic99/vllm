@@ -444,18 +444,34 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
     // sort the final items The logits of the elements to be sorted in the final
     // pass.
     auto insertionSort = [&]() {
+      // NaN compares false with everything: rank it above every number (as
+      // the histogram keys and torch.topk do) and tie NaNs with each other,
+      // so the ranks stay a permutation and every output slot is written.
+      bool hasNan = false;
+      for (int i = threadIdx.x; i < smemFinalDstIdx[0];
+           i += kNumThreadsPerBlock) {
+        hasNan |= isnan(smemFinal.items.logits[i]);
+      }
+      hasNan = __syncthreads_or(hasNan);
+      auto rank = [&](int i, float logit, auto withNan) {
+        int outIndex = 0;
+        const bool isNan = withNan && isnan(logit);
+        for (int j = 0; j < smemFinalDstIdx[0]; j++) {
+          auto otherLogit = smemFinal.items.logits[j];
+          if (logit < otherLogit || (logit == otherLogit && i < j) ||
+              (withNan && isnan(otherLogit) && (!isNan || i < j))) {
+            outIndex++;
+          }
+        }
+        return outIndex;
+      };
       // Sorting with insertion sort
       auto baseIdx = smemFoundTopKValues[0];
       for (int i = threadIdx.x; i < smemFinalDstIdx[0];
            i += kNumThreadsPerBlock) {
-        int outIndex = 0;
         auto logit = smemFinal.items.logits[i];
-        for (int j = 0; j < smemFinalDstIdx[0]; j++) {
-          auto otherLogit = smemFinal.items.logits[j];
-          if (logit < otherLogit || (logit == otherLogit && i < j)) {
-            outIndex++;
-          }
-        }
+        int outIndex = hasNan ? rank(i, logit, std::true_type{})
+                              : rank(i, logit, std::false_type{});
         // Store if outIndex is in bounds
         if (outIndex + baseIdx < topK) {
           smemOutput[outIndex + baseIdx] = smemFinal.items.indices[i];

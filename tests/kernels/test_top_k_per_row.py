@@ -1989,6 +1989,45 @@ def test_cooperative_topk_overflow_nan(
     assert torch.isnan(logits.gather(1, indices.long())).all()
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
+@pytest.mark.parametrize("op", ["prefill", "decode"])
+@pytest.mark.parametrize("num_nan", [512, 1000, 2000])
+@torch.inference_mode()
+def test_top_k_per_row_insertion_sort_nan(op: str, num_nan: int) -> None:
+    # At least top_k NaNs make the NaN bin the threshold bin, which short rows
+    # rank with the insertion sort: every output slot must hold a NaN position.
+    top_k, num_rows, seq_len = 512, 4, 2048
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    logits = torch.randn((num_rows, seq_len), generator=gen, device="cuda")
+    nan_pos = torch.rand((num_rows, seq_len), generator=gen, device="cuda")
+    logits.scatter_(1, nan_pos.topk(num_nan, dim=1).indices, float("nan"))
+    lengths = torch.full((num_rows,), seq_len, dtype=torch.int32, device="cuda")
+    indices = torch.full((num_rows, top_k), -2, dtype=torch.int32, device="cuda")
+
+    if op == "prefill":
+        torch.ops._C.top_k_per_row_prefill(
+            logits,
+            torch.zeros_like(lengths),
+            lengths,
+            indices,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+        )
+    else:
+        _run_topk_backend(
+            "top_k_per_row_decode", logits, lengths, indices, top_k, seq_len
+        )
+    torch.accelerator.synchronize()
+    assert torch.all((indices >= 0) & (indices < seq_len))
+    sorted_indices = indices.sort(dim=1).values
+    assert torch.all(sorted_indices[:, 1:] != sorted_indices[:, :-1])
+    assert torch.isnan(logits.gather(1, indices.long())).all()
+
+
 NAN_ORDERING_CASES = [
     # (backend, num_rows, dtype): persistent_topk runs its radix kernel at <= 32 rows,
     # FilteredTopK at 33-64 rows, and sampled_topk above 64 rows once
